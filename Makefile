@@ -1,15 +1,13 @@
 # STC-Link —— Makefile（SDCC mcs51）
 #
 # 用法：
-#   1) 设置 SDCC 环境变量：
+#   1) 设置 SDCC 环境变量（SDCC 的 bin 目录，需同时含 sdcc 与 cc1）：
 #        Windows:  $env:SDCC_BIN = "C:/.../sdcc/bin"
 #        Linux:    export SDCC_BIN=/path/to/sdcc/bin
 #   2) make                 # 构建两个镜像（输出在 build/）
 #      make stc-link        # 只构建完整镜像
 #      make stc-link-lite   # 只构建精简镜像
 #      make clean           # 删除 build/
-#
-# 推荐用仓库根目录的 build.ps1：自动找 SDCC、设置 SDCC_BIN/PATH 再调用 make。
 #
 # 可覆盖变量：FOSC=45158400（主频，必须与 STC-ISP 的 IRC 一致）
 
@@ -29,7 +27,7 @@ endif
 
 SDCC_BIN ?=
 ifeq ($(strip $(SDCC_BIN)),)
-$(error 未设置 SDCC_BIN：请先设置 SDCC 的 bin 目录，或运行仓库根目录的 build.ps1)
+$(error 未设置 SDCC_BIN：请先设置 SDCC 的 bin 目录（需同时包含 sdcc 与 cc1），再运行 make)
 endif
 
 SDCC := $(SDCC_BIN)/sdcc$(EXE)
@@ -48,7 +46,7 @@ SRCDIR := src
 INCLUDES := -I$(SRCDIR)
 COMMON_CFLAGS := -mmcs51 --std=c11 --model-large --disable-warning 110 \
                  $(INCLUDES) -DMAIN_Fosc=$(FOSC)UL
-COMMON_LDFLAGS := -mmcs51 --model-large --code-size 65536 --iram-size 256 \
+COMMON_LDFLAGS := -mmcs51 --model-large --iram-size 256 \
                   --xram-size 8192 --out-fmt-ihx
 
 # 完整镜像：DAP v2 bulk + CDC ACM；完整命令层 DAP.c；3 MHz 汇编 SWD 快路径；速度优先
@@ -57,13 +55,14 @@ FULL_SRCS := $(SRCDIR)/main.c $(SRCDIR)/cdc_bridge.c $(SRCDIR)/board.c \
              $(SRCDIR)/stc_usb_dev.c $(SRCDIR)/DAP.c
 FULL_CFLAGS := $(COMMON_CFLAGS) -DDAP_LITE=0 -DDAP_VARIANT_CDC=1 -DSWD_UNROLL=1 \
                --stack-auto --opt-code-speed
-FULL_LDFLAGS := $(COMMON_LDFLAGS) --stack-auto
+FULL_LDFLAGS := $(COMMON_LDFLAGS) --code-size 65536 --stack-auto
 
 # 精简镜像：仅 DAP v2 bulk；命令层与主程序合并为 main_lite.c；体积优先
+# Flash 硬上限 12 KiB（12,288 B）；MCU 实际有 64 KiB，但本项目按 12 KiB 预算约束
 LITE_SRCS := $(SRCDIR)/main_lite.c $(SRCDIR)/board.c $(SRCDIR)/swd_phys.c \
              $(SRCDIR)/usb_desc.c $(SRCDIR)/stc_usb_dev.c
 LITE_CFLAGS := $(COMMON_CFLAGS) -DDAP_LITE=1 -DDAP_VARIANT_CDC=0 --opt-code-size
-LITE_LDFLAGS := $(COMMON_LDFLAGS)
+LITE_LDFLAGS := $(COMMON_LDFLAGS) --code-size 12288
 
 # obj_rule 里用 CFLAGS_<profile> 取编译参数
 CFLAGS_full := $(FULL_CFLAGS)

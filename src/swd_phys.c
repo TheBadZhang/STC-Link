@@ -30,7 +30,7 @@
 #if !DAP_LITE
 #include "swd_fast.h"   /* 3 MHz 汇编快路径（仅完整镜像；见 swd_fast.c） */
 #else
-/* lite 镜像不编快路径，保持原来的 2 MHz 请求上限（见 docs/DAP.md §3.3） */
+/* lite 镜像不编快路径，保持原来的 2 MHz 请求上限（见 README.md「时钟档位与 3 MHz 汇编快路径」） */
 #define SWD_MAX_HZ 2000000UL
 #endif
 
@@ -211,7 +211,7 @@ void swd_set_clock(uint32_t hz)
 
 #if !DAP_LITE
     /*
-     * 3 MHz 快路径：只由主机要求的时钟档位决定（与参考实现 uDap 的
+     * 3 MHz 快路径：只由主机要求的时钟档位决定（与主机侧 DAP_Data.fast_clock 的
      * DAP_Data.fast_clock 同一语义），不看延时循环换算结果。快路径把
      * 时序写死在汇编里，swd_half_delay 不再参与；同时维护 DAP_Data.fast_clock
      * 供命令层/调试观察自洽。

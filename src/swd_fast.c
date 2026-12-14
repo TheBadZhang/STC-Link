@@ -35,7 +35,8 @@
  *
  * 指令周期依据
  * ============
- *   docs/STC8H.pdf §13.2「指令表」（p1023-1026）实测数据：
+ *   STC8H8K64U 技术手册 §13.2「指令表」（p1023-1026）实测数据（仓库参考件：
+ *   `stc8h-template/STC8H.pdf`）：
  *     NOP / CLR bit / SETB bit / MOV bit,C / MOV C,bit / RRC / SWAP / RR /
  *     CLR A / MOV direct,A / MOV A,direct / MOV direct,#data / XRL direct,A /
  *     ANL/ORL direct,#data / MOV DPTR,#data16                   = 1 时钟
