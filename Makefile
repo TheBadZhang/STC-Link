@@ -51,10 +51,10 @@ COMMON_CFLAGS := -mmcs51 --std=c11 --model-large --disable-warning 110 \
 COMMON_LDFLAGS := -mmcs51 --model-large --code-size 65536 --iram-size 256 \
                   --xram-size 8192 --out-fmt-ihx
 
-# 完整镜像：DAP v2 bulk + CDC ACM；完整命令层 DAP.c；软栈 + 速度优先
+# 完整镜像：DAP v2 bulk + CDC ACM；完整命令层 DAP.c；3 MHz 汇编 SWD 快路径；速度优先
 FULL_SRCS := $(SRCDIR)/main.c $(SRCDIR)/cdc_bridge.c $(SRCDIR)/board.c \
-             $(SRCDIR)/swd_phys.c $(SRCDIR)/usb_desc.c $(SRCDIR)/stc_usb_dev.c \
-             $(SRCDIR)/DAP.c
+             $(SRCDIR)/swd_phys.c $(SRCDIR)/swd_fast.c $(SRCDIR)/usb_desc.c \
+             $(SRCDIR)/stc_usb_dev.c $(SRCDIR)/DAP.c
 FULL_CFLAGS := $(COMMON_CFLAGS) -DDAP_LITE=0 -DDAP_VARIANT_CDC=1 -DSWD_UNROLL=1 \
                --stack-auto --opt-code-speed
 FULL_LDFLAGS := $(COMMON_LDFLAGS) --stack-auto

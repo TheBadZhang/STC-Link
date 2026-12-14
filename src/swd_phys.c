@@ -27,13 +27,19 @@
 #include "DAP.h"        /* DAP_Data / DAP_PORT_SWD / DAP_TRANSFER_* */
 #endif
 #include "swd_phys.h"   /* 公共 API；与 DAP.h 的同名宏用 #ifndef 互斥，顺序无关 */
+#if !DAP_LITE
+#include "swd_fast.h"   /* 3 MHz 汇编快路径（仅完整镜像；见 swd_fast.c） */
+#else
+/* lite 镜像不编快路径，保持原来的 2 MHz 请求上限（见 docs/DAP.md §3.3） */
+#define SWD_MAX_HZ 2000000UL
+#endif
 
 /* DAP_SWD_Configure / DAP_TransferConfigure 设置的参数 */
 __data uint8_t swd_turnaround  = 1;
 __data uint8_t swd_data_phase  = 0;
 __data uint8_t swd_idle_cycles = 0;
 
-/* 半周期附加延时（循环次数，0 = 全速） */
+/* 半周期附加延时（循环次数，0 = 全速）；仅 C 慢路径使用 */
 __data uint8_t swd_half_delay = 0;
 
 #define SWD_SWCLK   PIN_SWCLK
@@ -177,21 +183,19 @@ void swd_port_off(void)
 }
 
 /*
- * SWCLK 相关上限/默认值（可在 xmake 里 -D 覆盖）
+ * SWCLK 相关上限/默认值
  *
- * 实测（45.1584MHz，读写目标 RAM）：
- *   请求 1 MHz 时约 120 µs/字，对应实际 SWCLK 约 **0.5~0.6 MHz** ——
- *   下面的"延时补偿常数"（固定 12 周期 / 每轮 9 周期）是按 24MHz 下的
- *   位操作节奏标定的，在 45MHz 下偏保守，实际只跑到请求值的一半左右。
+ * 慢路径（本文件的 C 位翻转）：45.1584 MHz 下实测 1 MHz 请求档约 1.02 MHz
+ * （低 370 ns / 高 610 ns，占空比 37.8%），2 MHz 请求档约 1.7 MHz；再高的
+ * 请求无法靠插延时做出来。
  *
- * 因此把上限放到 2 MHz：宿主要 2 MHz 时实际约 1.1 MHz（约 2 倍提速），
- * 数据正确性用读回校验验证。
+ * 完整镜像请求 >= 3 MHz 时改走 swd_fast.c 的汇编快路径：15 个时钟/bit、
+ * 低 8 / 高 7、实际 3.01056 MHz，且整笔传输内每个 SWCLK 周期严格相等。
+ * 慢路径保留给 1 MHz / 2 MHz 等较低档位（以及 turnaround != 1 的回退），
+ * 不改变原有标定。lite 镜像不编快路径，上限仍是 2 MHz。
  */
 #ifndef SWD_DEFAULT_HZ
 #define SWD_DEFAULT_HZ 1000000UL
-#endif
-#ifndef SWD_MAX_HZ
-#define SWD_MAX_HZ 2000000UL
 #endif
 
 void swd_set_clock(uint32_t hz)
@@ -204,6 +208,21 @@ void swd_set_clock(uint32_t hz)
     if (hz > SWD_MAX_HZ) {
         hz = SWD_MAX_HZ;
     }
+
+#if !DAP_LITE
+    /*
+     * 3 MHz 快路径：只由主机要求的时钟档位决定（与参考实现 uDap 的
+     * DAP_Data.fast_clock 同一语义），不看延时循环换算结果。快路径把
+     * 时序写死在汇编里，swd_half_delay 不再参与；同时维护 DAP_Data.fast_clock
+     * 供命令层/调试观察自洽。
+     */
+    if (hz >= SWD_FAST_HZ) {
+        DAP_Data.fast_clock = 1U;
+        swd_half_delay = 0U;
+        return;
+    }
+    DAP_Data.fast_clock = 0U;
+#endif
 
     half = MAIN_Fosc / (2UL * hz);
 
@@ -282,6 +301,52 @@ void swd_sequence(uint8_t info, __xdata uint8_t *swdo, __xdata uint8_t *swdi)
         SWD_SWDIO = 1;
     }
 }
+
+#if !DAP_LITE
+/*
+ * ACK 不是 OK 时的收尾（WAIT/FAULT 的 dummy 数据相位、协议错误退避）。
+ *
+ * 这是完整镜像的 3 MHz 快路径用的收尾函数（慢路径保留自己原来的内联实现，
+ * 好让 lite 镜像的代码与加 3 MHz 快路径之前逐字节一致）。进入时 SWDIO 处于
+ * 输入态（请求结束后已释放），SWCLK 为高；快路径只在 ACK 拍后返回（非 OK），
+ * 没有打过数据相位，正好从这里接上。快路径下 swd_half_delay = 0，这里用慢
+ * 路径的 SWD_CLK() 打 dummy 时钟；WAIT/FAULT 本来就要主机重试，不影响正常
+ * 吞吐。
+ */
+static uint8_t swd_finish_bad_ack(uint8_t req, uint8_t ack)
+{
+    uint8_t i;
+
+    if ((ack == DAP_TRANSFER_WAIT) || (ack == DAP_TRANSFER_FAULT)) {
+        /* WAIT / FAULT：按 data_phase 补 dummy 数据相位 */
+        if (swd_data_phase && (req & DAP_TRANSFER_RnW)) {
+            for (i = 0u; i < 33u; i++) {
+                SWD_CLK();
+            }
+        }
+        for (i = 0u; i < swd_turnaround; i++) {
+            SWD_CLK();
+        }
+        SWDIO_OUTPUT();
+        if (swd_data_phase && !(req & DAP_TRANSFER_RnW)) {
+            SWD_SWDIO = 0;
+            for (i = 0u; i < 33u; i++) {
+                SWD_CLK();
+            }
+        }
+        SWD_SWDIO = 1;
+        return ack;
+    }
+
+    /* 协议错误：back off 数据相位 */
+    for (i = 0u; i < (uint8_t)(swd_turnaround + 33u); i++) {
+        SWD_CLK();
+    }
+    SWDIO_OUTPUT();
+    SWD_SWDIO = 1;
+    return ack;
+}
+#endif /* !DAP_LITE */
 
 uint8_t swd_transfer(uint8_t req, __data uint8_t *data)
 {
@@ -508,32 +573,110 @@ void SWD_Sequence(uint32_t info, const uint8_t *swdo, uint8_t *swdi)
                  (__xdata uint8_t *)(void *)swdi);
 }
 
-uint8_t SWD_Transfer(uint32_t request, uint32_t *data)
+/*
+ * 3 MHz 快路径用到的奇偶表（16 字节放 __code，不占 IRAM）。
+ * 对低 4 位查表得到半字节奇偶；把字节高/低半字节异或后再查表即得 8 位奇偶。
+ * 相比 SDCC 对 32 位值做 5 次 32 位移位折叠（每次几十周期）便宜得多。
+ */
+static const __code uint8_t swd_parity4[16] = {
+    0u, 1u, 1u, 0u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 1u, 0u
+};
+
+uint8_t SWD_Transfer(uint32_t request, __data uint32_t *data)
 {
     uint8_t buf[4];
     uint8_t ack;
+    uint8_t req = (uint8_t)request;
+    __data uint8_t *p;
+    uint8_t low;
+    uint8_t x;
 
     /* 把命令层维护的时序参数同步给物理层（非重入，仅主循环调用） */
     swd_turnaround  = DAP_Data.swd_conf.turnaround;
     swd_data_phase  = DAP_Data.swd_conf.data_phase;
     swd_idle_cycles = DAP_Data.transfer.idle_cycles;
 
-    if ((request & DAP_TRANSFER_RnW) != 0U) {
-        ack = swd_transfer((uint8_t)request, buf);
+#if !DAP_LITE
+    /*
+     * 3 MHz 快路径（swd_fast.c）：仅当主机请求 >= 3 MHz（DAP_Data.fast_clock
+     * 由 swd_set_clock 置位）且 turnaround == 1 时走。turnaround != 1 没有
+     * 对应快路径时序，回退慢路径（仍正确，只是慢）。
+     *
+     * 读：汇编填 swd_fast_d0..d3 / swd_fast_parity_rx；C 只做 4 字节回填与
+     *     奇偶校验；写：C 只做 4 字节装入、奇偶计算和请求字节拼装。
+     * 数据指针是 __data（内部 RAM，见 DAP.h 说明），字节按小端逐字节访问
+     * （p[0] 是 LSB），避免 8051 通用指针分派与 32 位移位拼装。
+     */
+    if ((DAP_Data.fast_clock != 0u) && (swd_turnaround == 1u)) {
+        low = (uint8_t)(req & 0x0Fu);
+        swd_fast_reqbyte = (uint8_t)(0x81u | (low << 1) |
+                                     ((uint8_t)(swd_parity4[low]) << 5));
+
+        if ((req & DAP_TRANSFER_RnW) != 0u) {
+            swd_fast_read_xfer();
+            ack = swd_fast_ack;
+            if (ack == DAP_TRANSFER_OK) {
+                if (data != 0) {
+                    p = (__data uint8_t *)data;
+                    p[0] = swd_fast_d0;
+                    p[1] = swd_fast_d1;
+                    p[2] = swd_fast_d2;
+                    p[3] = swd_fast_d3;
+                }
+                x = (uint8_t)(swd_fast_d0 ^ swd_fast_d1 ^
+                              swd_fast_d2 ^ swd_fast_d3);
+                x ^= (uint8_t)(x >> 4);
+                if (swd_parity4[x & 0x0Fu] !=
+                    (uint8_t)(swd_fast_parity_rx >> 7)) {
+                    ack = DAP_TRANSFER_ERROR;
+                }
+            } else {
+                ack = swd_finish_bad_ack(req, ack);
+            }
+            return ack;
+        }
+
+        if (data != 0) {
+            p = (__data uint8_t *)data;
+            swd_fast_d0 = p[0];
+            swd_fast_d1 = p[1];
+            swd_fast_d2 = p[2];
+            swd_fast_d3 = p[3];
+        } else {
+            swd_fast_d0 = swd_fast_d1 = swd_fast_d2 = swd_fast_d3 = 0u;
+        }
+        x = (uint8_t)(swd_fast_d0 ^ swd_fast_d1 ^ swd_fast_d2 ^ swd_fast_d3);
+        x ^= (uint8_t)(x >> 4);
+        swd_fast_parity = swd_parity4[x & 0x0Fu];
+        swd_fast_write_xfer();
+        ack = swd_fast_ack;
+        if (ack != DAP_TRANSFER_OK) {
+            ack = swd_finish_bad_ack(req, ack);
+        }
+        return ack;
+    }
+#endif
+
+    if ((req & DAP_TRANSFER_RnW) != 0u) {
+        ack = swd_transfer(req, buf);
         if ((ack == DAP_TRANSFER_OK) && (data != 0)) {
-            *data = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
-                    ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+            p = (__data uint8_t *)data;
+            p[0] = buf[0];
+            p[1] = buf[1];
+            p[2] = buf[2];
+            p[3] = buf[3];
         }
     } else {
         if (data != 0) {
-            buf[0] = (uint8_t)(*data);
-            buf[1] = (uint8_t)(*data >> 8);
-            buf[2] = (uint8_t)(*data >> 16);
-            buf[3] = (uint8_t)(*data >> 24);
+            p = (__data uint8_t *)data;
+            buf[0] = p[0];
+            buf[1] = p[1];
+            buf[2] = p[2];
+            buf[3] = p[3];
         } else {
             buf[0] = buf[1] = buf[2] = buf[3] = 0U;
         }
-        ack = swd_transfer((uint8_t)request, buf);
+        ack = swd_transfer(req, buf);
     }
     return ack;
 }
@@ -577,7 +720,7 @@ uint8_t SWD_Transfer(uint32_t request, uint32_t *data)
 #define SWD_XFER_RETRY        8u
 
 /* 发一条 SWD 事务，WAIT 时重试；返回 ACK（DAP_TRANSFER_OK / WAIT / FAULT） */
-static uint8_t swd_xfer_retry(uint32_t request, uint32_t *data)
+static uint8_t swd_xfer_retry(uint32_t request, __data uint32_t *data)
 {
     uint32_t retry = SWD_XFER_RETRY;
     uint8_t ack;
@@ -596,7 +739,7 @@ static uint8_t swd_dp_write(uint32_t addr, uint32_t value)
 }
 
 /* DP 读：request = A[3:2]，APnDP=0、RnW=1 */
-static uint8_t swd_dp_read(uint32_t addr, uint32_t *value)
+static uint8_t swd_dp_read(uint32_t addr, __data uint32_t *value)
 {
     return (swd_xfer_retry((addr & 0x0CUL) | DAP_TRANSFER_RnW, value)
             == DAP_TRANSFER_OK) ? 1u : 0u;

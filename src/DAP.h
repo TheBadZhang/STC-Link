@@ -262,7 +262,10 @@ extern void     JTAG_IR         (uint32_t ir);
 extern uint32_t JTAG_ReadIDCode (void);
 extern void     JTAG_WriteAbort (uint32_t data);
 extern uint8_t  JTAG_Transfer   (uint32_t request, uint32_t *data);
-extern uint8_t  SWD_Transfer    (uint32_t request, uint32_t *data);
+/* [STC-Link] 数据缓冲统一在内部 RAM（DAP.c 的局部 uint32_t data / 软复位栈上
+ * 局部量），用 __data 指针避免 8051 通用指针的 __gptrget/__gptrput 分派开销；
+ * 3 MHz 快路径下每字可省约 2 µs。NULL 仍表示不取/不填数据。 */
+extern uint8_t  SWD_Transfer    (uint32_t request, __data uint32_t *data);
 
 extern void     Delayms         (uint32_t delay);
 

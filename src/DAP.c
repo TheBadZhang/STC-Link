@@ -24,6 +24,7 @@
 #include <string.h>
 #include "DAP_config.h"
 #include "DAP.h"
+#include "swd_phys.h" /* SWD_MAX_HZ / SWD_FAST_HZ 与 swd_set_clock（STC-Link 补丁） */
 
 
 #if (DAP_PACKET_SIZE < 64U)
@@ -62,17 +63,18 @@ static const char DAP_FW_Ver [] = DAP_FW_VER;
 // Common clock delay calculation routine
 //   clock:    requested SWJ frequency in Hertz
 /* [STC-Link 补丁] 时钟延时统一交给 swd_phys.c 的 swd_set_clock()，
- * DAP.c 只保留 fast_clock/clock_delay 字段供协议层自洽。 */
-extern void swd_set_clock(uint32_t clock);
+ * DAP.c 只保留 fast_clock/clock_delay 字段供协议层自洽。
+ *
+ * 上限 3 MHz：请求 >= 3 MHz 时 swd_set_clock() 会置 DAP_Data.fast_clock=1，
+ * SWD_Transfer 改走 swd_fast.c 的 15-clock/bit 汇编快路径；低于 3 MHz 仍走
+ * 原 C 位翻转慢路径（1 MHz / 2 MHz 档的既有标定不变）。 */
 __attribute__((weak)) void Set_Clock_Delay(uint32_t clock) {
-  DAP_Data.fast_clock  = 0U;
   DAP_Data.clock_delay = 1U;
-  /* [STC-Link] 硬上限 2 MHz：swd_phys.c 的 SWD_MAX_HZ 也是 2 MHz。主频
-   * 45.1584 MHz + SWD_UNROLL 整字节展开下，2 MHz 请求对应实际 SWCLK 约
-   * 1.1 MHz（比 1 MHz 请求快约一倍）；再高的请求只会被钳位，没有意义。
-   * 数据正确性由宿主测试与读回校验验证。 */
-  if ((clock == 0U) || (clock > 2000000UL)) {
-    clock = 2000000UL;
+  if (clock == 0U) {
+    clock = DAP_DEFAULT_SWJ_CLOCK;
+  }
+  if (clock > SWD_MAX_HZ) {
+    clock = SWD_MAX_HZ;
   }
   swd_set_clock(clock);
 }
@@ -1429,14 +1431,25 @@ static uint32_t DAP_Transfer(const uint8_t *request, uint8_t *response) {
 //   response: pointer to response data
 //   return:   number of bytes in response
 #if (DAP_SWD != 0)
-static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response) {
-  uint32_t  request_count;
-  uint32_t  request_value;
-  uint32_t  response_count;
-  uint32_t  response_value;
-  uint8_t  *response_head;
-  uint32_t  retry;
-  uint32_t  data;
+/* [STC-Link 优化] 3 MHz 快路径下 SWD 传输本身已压到 48 clocks/字（约 16 µs），
+ * 块传输的瓶颈变成命令层每字的搬运与 32 位拼装。这里针对 block 命令做两件事：
+ *   1. request/response 固定指向 USB 的 xdata 缓冲（见 DAP_ProcessCommand），
+ *      改用 __xdata 指针，逐字节访问直接走 MOVX @DPTR，不再经通用指针
+ *      __gptrget/__gptrput 分派（原来每读/写 1 字要调 4 次，约 25 µs/字）；
+ *   2. 数据用 4 字节缓冲按小端逐字节收发（SWD_Transfer 的 data 参数是
+ *      __data uint32_t *，内部也只按 4 字节访问），去掉 32 位移位拼装；
+ *   3. 计数/重试次数改用 16 位（取值本来就不超过 16 位）。
+ * 语义与原实现一致：读 block 的 AP posted read、WAIT 重试、最后一个写后的
+ * DP RDBUFF 检查都保持不变。 */
+static uint32_t DAP_SWD_TransferBlock(const __xdata uint8_t *request,
+                                      __xdata uint8_t *response) {
+  uint16_t request_count;
+  uint8_t  request_value;
+  uint16_t response_count;
+  uint8_t  response_value;
+  __xdata uint8_t *response_head;
+  uint16_t retry;
+  uint8_t  data[4]; /* stack-auto：栈在内部 RAM，转成 __data 指针按小端逐字节用 */
 
   response_count = 0U;
   response_value = 0U;
@@ -1447,8 +1460,8 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
 
   request++;            // Ignore DAP index
 
-  request_count = (uint32_t)(*(request+0) << 0) |
-                  ((uint32_t)(*(request+1)) << 8);
+  request_count = (uint16_t)((uint16_t)request[0] |
+                             ((uint16_t)request[1] << 8));
   request += 2;
   if (request_count == 0U) {
     goto end;
@@ -1475,31 +1488,32 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
       }
       retry = DAP_Data.transfer.retry_count;
       do {
-        response_value = SWD_Transfer(request_value, &data);
+        response_value = SWD_Transfer(request_value,
+                                      (__data uint32_t *)(void *)data);
       } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
       if (response_value != DAP_TRANSFER_OK) {
         goto end;
       }
-      // Store data
-      *response++ = (uint8_t) data;
-      *response++ = (uint8_t)(data >>  8);
-      *response++ = (uint8_t)(data >> 16);
-      *response++ = (uint8_t)(data >> 24);
+      // Store data (little-endian bytes from SWD)
+      *response++ = data[0];
+      *response++ = data[1];
+      *response++ = data[2];
+      *response++ = data[3];
       response_count++;
     }
   } else {
     // Write register block
     while (request_count--) {
-      // Load data
-      data = (uint32_t)(*(request+0) <<  0) |
-             ((uint32_t)(*(request+1)) << 8) |
-             ((uint32_t)(*(request+2)) << 16) |
-             ((uint32_t)(*(request+3)) << 24);
-      request += 4;
+      // Load data (little-endian bytes to SWD)
+      data[0] = *request++;
+      data[1] = *request++;
+      data[2] = *request++;
+      data[3] = *request++;
       // Write DP/AP register
       retry = DAP_Data.transfer.retry_count;
       do {
-        response_value = SWD_Transfer(request_value, &data);
+        response_value = SWD_Transfer(request_value,
+                                      (__data uint32_t *)(void *)data);
       } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
       if (response_value != DAP_TRANSFER_OK) {
         goto end;
@@ -1514,9 +1528,9 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
   }
 
 end:
-  *(response_head+0) = (uint8_t)(response_count >> 0);
-  *(response_head+1) = (uint8_t)(response_count >> 8);
-  *(response_head+2) = (uint8_t) response_value;
+  response_head[0] = (uint8_t)(response_count >> 0);
+  response_head[1] = (uint8_t)(response_count >> 8);
+  response_head[2] = response_value;
 
   return ((uint32_t)(response - response_head));
 }
@@ -1709,7 +1723,11 @@ static uint32_t DAP_TransferBlock(const uint8_t *request, uint8_t *response) {
   switch (DAP_Data.debug_port) {
 #if (DAP_SWD != 0)
     case DAP_PORT_SWD:
-      num = DAP_SWD_TransferBlock (request, response);
+      /* [STC-Link] request/response 指向 main.c 的 xdata 队列缓冲或
+       * DAP_ExecuteCommand 的 xdata 包内；显式转 __xdata 让 SDCC 生成
+       * 直接 MOVX，而不是通用指针分派。 */
+      num = DAP_SWD_TransferBlock((const __xdata uint8_t *)request,
+                                  (__xdata uint8_t *)response);
       break;
 #endif
 #if (DAP_JTAG != 0)

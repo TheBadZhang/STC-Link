@@ -2,22 +2,24 @@
 
 基于 STC8H8K64U（8051 核，SDCC 4.6 / mcs51）的 USB 调试探针固件。USB 设备控制器由
 本工程的单文件设备栈直接驱动（`stc_usb_dev.c`，无移植层 / 无 OSAL / 无函数指针回调），
-DAP 命令层在 `DAP.c`，SWD 位操作在 `swd_phys.c`。
+DAP 命令层在 `DAP.c`，SWD 位操作在 `swd_phys.c`（1M/2M 慢路径）与 `swd_fast.c`
+（完整镜像 3M 汇编快路径）。
 
 本目录构建 **2 个镜像**：
 
 | 目标 | 形态 | 端点 | 命令层 | 用途 |
 | --- | --- | --- | --- | --- |
-| `stc-link` | DAP v2 bulk + CDC ACM 复合：3 接口 / 5 端点，98B 配置，`EF/02/01` + IAD，MS OS 2.0 | EP1 OUT / EP2 IN（64B）+ EP3 IN(16B) / EP4 OUT / EP5 IN | `DAP.c`（DAP 2.1.1） | SWD 调试 + 一路虚拟串口桥到目标 UART2 |
-| `stc-link-lite` | DAP-only：2 接口 + IAD，49B 配置，MS OS 2.0 | EP1 OUT / EP2 IN（64B） | `main_lite.c`（DAP 2.1.0 SWD 子集已合并） | 只要 SWD 调试的场合；Flash 预算 12 KiB，SWDIO 改到 P3.3 |
+| `stc-link` | DAP v2 bulk + CDC ACM 复合：3 接口 / 5 端点，98B 配置，`EF/02/01` + IAD，MS OS 2.0 | EP1 OUT / EP2 IN（64B）+ EP3 IN(16B) / EP4 OUT / EP5 IN | `DAP.c`（DAP 2.1.1） | SWD 调试 + 一路虚拟串口桥到目标 UART2；含 3M 快路径 |
+| `stc-link-lite` | DAP-only：2 接口 + IAD，49B 配置，MS OS 2.0 | EP1 OUT / EP2 IN（64B） | `main_lite.c`（DAP 2.1.0 SWD 子集已合并） | 只要 SWD 调试的场合；Flash 预算 12 KiB，SWDIO 改到 P3.3；不编快路径 |
 
 | 目标 | Flash | XRAM | IRAM 栈余量 | hex |
 | --- | --- | --- | --- | --- |
-| `stc-link` | **29,773 B（45.4%）** | 1,079 B | 223 B | `build/stc-link.hex`（71,806 B） |
+| `stc-link` | **31,016 B（47.3%）** | 1,079 B | 223 B | `build/stc-link.hex`（74,799 B） |
 | `stc-link-lite` | **12,204 B（18.6%）** | 400 B | 165 B | `build/stc-link-lite.hex`（29,436 B） |
 
-- `stc-link` SHA256：`680F81B8051B71B84AF99C68A6135D5B8FA5D5E3488072EE83EF8E9CF2890660`
+- `stc-link` SHA256：`F935FC7497A201A11ED93BC82891A6ACD7359D96177A8E097F88C7CB606DA50C`
 - `stc-link-lite` SHA256：`07183F02DA5EA557A171D38946A0705052D3E0C14828DD9881BB3EDE529F1C83`
+  （与加 3M 快路径前逐字节相同）
 
 两个镜像共用同一套设备栈、描述符（`usb_desc.c` 的 `DAP_VARIANT_CDC` 分支）、板级
 代码与 SWD 物理层；差异由 Makefile 的 `-D` 宏（`DAP_LITE` / `DAP_VARIANT_CDC`）和
@@ -40,7 +42,8 @@ src/
 ├── usb_ident.h      USB 对外身份串（描述符与 DAP_Info 共用）
 ├── stc_usb_dev.c/.h STC8H8K64U 专用 USB 设备栈
 ├── board.c/.h       板级初始化、LED、NRESET、DTR/RTS、毫秒延时、芯片唯一 ID
-├── swd_phys.c/.h    SWD 位翻转物理层 + 命令层适配与目标软复位
+├── swd_phys.c/.h    SWD C 位翻转慢路径（1M/2M）+ 命令层适配与目标软复位
+├── swd_fast.c/.h    3 MHz SWD 汇编快路径（仅完整镜像；15-clock/bit、48 clocks/字）
 ├── config.h         主频等全局配置
 ├── stc8h.h          SDCC 版 SFR/位定义
 ├── compiler.h       编译器抽象（STC_ISR / STC_NOP / 存储空间）
@@ -87,7 +90,11 @@ make FOSC=45158400    # 覆盖主频
    CDC 波特率、延时和 SWD 时序都会按错误主频换算）。USB 时钟由内部 IRC48M
    独立提供，不受该选项影响；
 3. 勾选「复位脚用作 I/O 口」（P5.4 出厂是 RST，不勾选则 NRESET 不受控）；
-4. 冷启动进 ISP 下载，完成后重新上电。
+4. **进 USB-ISP**：STC8H8K64U 需要冷启动时把 **P3.2（=SWCLK）拉低**（短接到 GND），
+   再给探针上电/插 USB，约 1 秒后松开；STC-ISP 出现 `(HID1) USB-Writer` 后选择它并
+   点「下载/编程」，完成后探针会重新枚举为 CMSIS-DAP。本固件没有实现
+   `@STCISP#` / `IAP_CONTR=0x60` 不停电下载，**只重新插拔 USB 会直接回到用户固件**；
+   热复位/看门狗复位在 USB 用户程序下不会自动重枚举（需要冷启动）。
 
 ## 引脚
 
@@ -120,7 +127,11 @@ make FOSC=45158400    # 覆盖主频
 - 完整镜像支持两条复位路径：`DAP_ResetTarget`（先让目标执行 `SYSRESETREQ`，再拉低
   nRESET 20ms 后释放）与 `DAP_SWJ_Pins` 拉 nRESET；lite 只有 nRESET 脉冲；
 - 目标板必须接 nRESET（P5.4），否则复位功能依赖目标自身电路；
-- SWCLK 请求上限 2 MHz；实际速度受 8051 位操作开销限制（详见 `swd_phys.c` 注释）。
+- **3 MHz 汇编快路径（仅完整镜像）**：主机 `DAP_SWJ_Clock >= 3 MHz` 且 `turnaround==1`
+  时走 `swd_fast.c`：15 clocks/bit（低 8 / 高 7），实际 **3.01056 MHz**，请求/ACK/
+  数据/奇偶/idle 全部同一模板，整字 48 clocks（≈15.9 µs）；1M/2M 仍走 `swd_phys.c`
+  的 C 慢路径（约 1.02 / 1.7 MHz）。lite 上限仍是 2 MHz（不编快路径）。
+  `SWJ_Sequence`/`SWD_Sequence`、turnaround≠1 仍走慢路径；详见 `docs/DAP.md` §3.3。
 
 ## 串口（仅全功能镜像）
 
@@ -130,23 +141,24 @@ make FOSC=45158400    # 覆盖主频
   **lite 的 P3.3 是 SWDIO，不能当 RTS 用**；
 - 自检：P1.1 与 P1.0 短接，115200 8N1、关闭流控后做回环测试。
 
-## 硬件验证（合并版，2026-12-13，IRC=45.1584MHz）
+## 硬件验证（合并版，2026-12-14 v2，IRC=45.1584MHz）
 
 - 识别：`pyocd list` → `STC-Link CMSIS-DAP` / `F784C9E40A0BCA`；`DAP_Info` vendor
-  `STC-Link`、product `CMSIS-DAP`、FW 2.1.1、caps 0x11、包数 4×64；CDC 口 `COM21`；
-- pyOCD：CPUID `0x410FC241`、halt；RAM 单字 PASS；16 KiB 块 **写 46.4 / 读 44.4
-  KiB/s**（84.2/87.9 µs/字）；
-- `tools/bench_dap.py`（16 KiB 块、64B 包）：1 MHz 写 46.0 / 读 44.7 KiB/s
-  （84.9/87.3 µs/字）；**2 MHz 写 59.9 / 读 58.5 KiB/s**（65.3/66.7 µs/字）；
+  `STC-Link`、product `CMSIS-DAP`、FW 2.1.1、caps 0x11、包数 4×64；
+- pyOCD（`verify_dap_hw.py --freq 3000000`）：CPUID `0x410FC241`、halt；RAM 单字 PASS；
+  16 KiB 块 **写 100.9 / 读 102.2 KiB/s**（38.7/38.2 µs/字）；
+- `tools/bench_dap.py`（16 KiB 块、64B 包）：
+  - 1 MHz：写 51.3 / 读 48.0 KiB/s；
+  - 2 MHz：写 69.2 / 读 64.3 KiB/s；
+  - **3 MHz：写 98.5 / 读 102.8 KiB/s**（39.6/38.0 µs/字）；旧固件 2M/3M 档均为
+    59.9/58.5 KiB/s，**3M 档 +64% 写 / +76% 读**；
 - 复位 A（`DAP_SWJ_Pins` nRESET）DHCSR `0x00030003`→`0x03010001`；复位 B
   （`DAP_ResetTarget`）应答 `0a 00 01`，DHCSR `0x01030003`→`0x03010001`；均 PASS；
-- OpenOCD 0.12：`Using CMSIS-DAPv2 ... serial=F784C9E40A0BCA`、`SWD supported`、
-  `Atomic commands supported`、`FW Version 2.1.1`、`Interface ready`、
-  `clock speed 2000 kHz`；
-- CDC 回环：9 种长度（1/8/32/63/64/65/128/200/256 B）全对；1 KiB 绝对时序 @9600
-  1072.8 ms / @115200 89.8 ms / @230400 45.3 ms（ratio 1.006/1.010/1.019）
-  → 实板 IRC = 45.1584MHz；
-- 稳定性：pyOCD 200 轮 16 KiB RAM 块写读 **200/200、0 错误**（6.25 ms/轮）。
+- SLogic16（10 MS/s，D0=SWCLK）抓取：每个字 48 个连续 SWCLK，48-clock burst 跨度
+  158–159 采样点 ≈15.8–15.9 µs，与 48×15 clocks 吻合；每个 burst 拍数一致，无缺拍；
+- **本轮未复测**：OpenOCD、CDC 回环（`verify_dap_hw.py` 的 CDC 项因 P1.0–P1.1 未短接
+  记 FAIL）、200 轮稳定性；USB/CDC 代码未改，2026-12-13 旧固件结果为：OpenOCD
+  `Interface ready`/`clock speed 2000 kHz`、CDC 9 种长度全对、200/200 轮 0 错误。
 
 > **STC-ISP 的 IRC 必须选 45.1584MHz**（与 Makefile `FOSC` 一致）。曾用 IRC=24MHz
 > 误配测试：功能仍全部 PASS，但 bench 约 24.5/23.8 KiB/s（1 MHz）、CDC 1 KiB
@@ -159,9 +171,14 @@ make FOSC=45158400    # 覆盖主频
 2. CDC 只支持 8N1（仅全功能镜像）；高波特率下 UART2 中断与 USB 同级、不嵌套，
    理论上可能丢字节；
 3. lite 镜像 Flash 预算 12 KiB（当前 12,204 B，余量 84 B）；加功能前先确认余量；
-   lite 也尚未做硬件验证（SWDIO=P3.3、nRESET-only 复位）；
+   lite 不编 3M 快路径，也尚未做硬件验证（SWDIO=P3.3、nRESET-only 复位）；
 4. lite 不链接完整命令层，也没有 CDC 与目标软复位；
-5. Keil (MDK) 客户端复位尚未由用户确认（探针侧两条复位路径已实板 PASS）。
+5. Keil (MDK) 客户端复位尚未由用户确认（探针侧两条复位路径已实板 PASS）；
+6. 3 MHz 快路径仅覆盖 `SWD_Transfer`；`SWJ_Sequence`/`SWD_Sequence`、turnaround≠1
+   仍走 C 慢路径；3M 档每字 48 clocks ≈15.9 µs，实测 39.6 µs/字，剩余时间在
+   DAP block 循环、`SWD_Transfer` 适配与 USB 往返；
+7. 未实现 `@STCISP#` / `IAP_CONTR=0x60` 不停电下载：重烧探针固件需 P3.2 拉低冷启动
+   进入 USB-ISP（见「烧录」）。
 
 ## 维护要点（改代码前先读）
 
@@ -174,5 +191,20 @@ make FOSC=45158400    # 覆盖主频
   `usb_dev_irq_suspend()/resume()` + 设备栈 `usb_lock()` + 无 UART2 ISR。
 - **主频**：Makefile `FOSC` 同时写 `-DMAIN_Fosc=` 与链接宏；改 IRC 时必须同步。
 - **栈余量**：完整镜像 223 B、lite 165 B；大局部数组一律放 `__xdata`。
+- **3 MHz 快路径（`swd_fast.c`）维护**：
+  - `__asm` 块里的注释**只写 ASCII**：SDCC 会把中文转成很长的 `\Uxxxxxxxx`，ASXXXX
+    的注释行缓冲会溢出（实测 assembler 崩溃）；
+  - 汇编里的 `.rept N` / `.macro` 结束符都是 **`.endm`**（不是 `.endr`；用 `.endr` 会
+    静默吞掉后面的代码）；
+  - 两个 asm 函数没有 C 局部变量、不碰 `_bp`/SP、直接 `ret`；不要往里加 C 变量
+    （SDCC 不知道 inline asm 的 clobber，会把 C 变量留在 R 寄存器里）；
+  - 指令条数就是时序：任何增删都要同步补 NOP，保持每拍 15 clocks（低 8 / 高 7）；
+    改完用 `-S` 生成 asm，按 STC8H 指令表逐条核算并用列表模拟器核对；
+  - `SWD_Transfer` 的 `data` 参数是 **`__data` 指针**（DAP.c/软复位的局部量都在内部
+    RAM）；`DAP_SWD_TransferBlock` 的 request/response 假定在 **xdata**（USB 队列/
+    ExecuteCommands 包内），若新增调用方传栈上缓冲需重新审视；
+  - 快路径只由 `DAP_Data.fast_clock`（`swd_set_clock` 在 >=3MHz 时置位）+ turnaround==1
+    触发；lite 不链接 `swd_fast.c`，改动 shared 代码时保证 lite hex 不变（本仓库用
+    SHA256 对比）。
 - 构建后依次跑根目录的 `tools/build_report.ps1`、`tools/check_vectors.py`、
   `tools/check_cherrydap_image.py`；上机再用 `tools/verify_dap_hw.py`。
