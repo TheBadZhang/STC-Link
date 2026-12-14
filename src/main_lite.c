@@ -264,7 +264,9 @@ static uint8_t dap_swd_configure(__xdata uint8_t *req)
 {
     __data uint8_t value = req[0];
 
-    swd_turnaround = (uint8_t)((value & 0x03u) + 1u);
+    /* lite 只保留 3 MHz 汇编快路径：turnaround 固定为 1；
+     * data_phase 仍按主机配置用于 WAIT/FAULT 收尾。 */
+    swd_turnaround = 1u;
     swd_data_phase = (uint8_t)((value & 0x04u) ? 1u : 0u);
     return DAP_OK;
 }

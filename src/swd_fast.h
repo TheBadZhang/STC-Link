@@ -1,10 +1,12 @@
 /*
- * STC-Link —— 3 MHz SWD 汇编快路径接口（仅完整镜像 stc-link）
+ * STC-Link —— 3 MHz SWD 汇编快路径接口
  *
- * 只有完整镜像链接 swd_fast.c；lite 镜像（DAP_LITE=1）Flash 预算只有 12 KiB，
- * 不编入快路径，仍走 swd_phys.c 的 C 位翻转慢路径。
+ * 两个镜像都走 3 MHz 快路径：
+ *   - 完整镜像 stc-link：链接 swd_fast.c（全展开，15 clocks/bit）；
+ *   - 精简镜像 stc-link-lite：链接 swd_fast_lite.c（紧凑循环，SWDIO=P3.3，
+ *     只保留快路径；12 KiB 预算内）。
  *
- * 调用约定（由 swd_phys.c 的 SWD_Transfer 准备）：
+ * 调用约定（由 swd_phys.c 的 SWD_Transfer / lite swd_transfer 准备）：
  *   写：填 swd_fast_reqbyte / swd_fast_d0..d3 / swd_fast_parity，再调
  *       swd_fast_write_xfer()；读：填 swd_fast_reqbyte，再调
  *       swd_fast_read_xfer()；完成后 swd_fast_ack 是 3 bit ACK 原始值

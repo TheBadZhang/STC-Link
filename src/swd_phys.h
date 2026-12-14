@@ -45,10 +45,11 @@
 #define DP_RDBUFF    0x0Cu
 #endif
 
-/* ---- 时钟档位（完整镜像）----
- * 45.1584 MHz 下慢路径（C 位翻转）实际约 1~1.7 MHz；请求 >= 3 MHz 时完整
- * 镜像改走 swd_fast.c 的 15-clock/bit 汇编快路径（实际 3.01056 MHz）。
- * lite 镜像不编入快路径，仍保持 2 MHz 上限。 */
+/* ---- 时钟档位 ----
+ * 完整镜像：1/2 MHz 走 C 位翻转慢路径，>= 3 MHz 走 swd_fast.c 的 15-clock/bit
+ * 汇编快路径（实际 3.01056 MHz）；
+ * lite 镜像：swd_transfer 固定走 swd_fast_lite.c 的 3 MHz 快路径（turnaround
+ * 固定 1，无慢速通道）；SWJ_Sequence / SWD_Sequence 仍用约 1 MHz 的 C 位操作。 */
 #if !DAP_LITE
 #define SWD_MAX_HZ   3000000UL /* 完整镜像请求上限（3 MHz 快路径） */
 #define SWD_FAST_HZ  3000000UL /* >= 此频率走 swd_fast.c 汇编快路径 */

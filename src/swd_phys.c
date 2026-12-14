@@ -8,13 +8,15 @@
  *
  * 本文件按 DAP_LITE 分两层：
  *   1. 公共位翻转层（两个镜像都用）：swd_port_* / swd_set_clock / swj_sequence /
- *      swd_sequence / swd_transfer / swd_pins_* / swd_delay_us / swd_reset_target；
+ *      swd_sequence / swd_pins_* / swd_delay_us / swd_reset_target；
+ *      lite 的 swd_transfer 走 swd_fast_lite.c 的 3 MHz 汇编快路径；
  *   2. 命令层适配（#if !DAP_LITE，只有完整镜像编进来）：SWJ_Sequence /
  *      SWD_Sequence / SWD_Transfer 三个适配入口 + 目标软复位（写 AIRCR 的
- *      SYSRESETREQ）。lite 镜像不链接完整命令层，这段整个不编译。
+ *      SYSRESETREQ）。完整镜像的 SWD_Transfer 在 1M/2M 走慢路径、3M 走快路径；
+ *      lite 只保留 3 MHz 快路径。
  *
- * 速度: 45.1584MHz 下本实现约 0.8~1.2MHz SWCLK（完整镜像开 SWD_UNROLL 后
- *       每字的循环开销更低）；swd_set_clock() 只会更慢，不会超过物理上限。
+ * 速度: 完整镜像 3M 档 3.01056 MHz 汇编快路径；1M/2M 走 C 位翻转慢路径。
+ *       lite 全程 3.01056 MHz 汇编快路径（turnaround 固定 1）。
  *       所有位操作均用 __data 局部变量 + 直接位寻址，避免 large 内存模型把
  *       变量放到 XRAM 造成 DPTR 访问开销。
  */
@@ -27,12 +29,7 @@
 #include "DAP.h"        /* DAP_Data / DAP_PORT_SWD / DAP_TRANSFER_* */
 #endif
 #include "swd_phys.h"   /* 公共 API；与 DAP.h 的同名宏用 #ifndef 互斥，顺序无关 */
-#if !DAP_LITE
-#include "swd_fast.h"   /* 3 MHz 汇编快路径（仅完整镜像；见 swd_fast.c） */
-#else
-/* lite 镜像不编快路径，保持原来的 2 MHz 请求上限（见 README.md「时钟档位与 3 MHz 汇编快路径」） */
-#define SWD_MAX_HZ 2000000UL
-#endif
+#include "swd_fast.h"   /* 3 MHz 汇编快路径（swd_fast.c / swd_fast_lite.c） */
 
 /* DAP_SWD_Configure / DAP_TransferConfigure 设置的参数 */
 __data uint8_t swd_turnaround  = 1;
@@ -94,8 +91,9 @@ __data uint8_t swd_half_delay = 0;
  * 实测：把 32 位数据相位从"32 次循环"展开成"4 次整字节"后，
  *   代码体积约 +3.5 KB，但每字耗时明显下降。
  * 体积与速度在这里是硬冲突，所以做成开关：
- *   SWD_UNROLL = 0（默认）  体积优先，保留逐位循环（lite 镜像 stc-link-lite）
- *   SWD_UNROLL = 1          速度优先，整字节展开（完整镜像 stc-link）
+ *   SWD_UNROLL = 0          逐位循环（未展开配置）
+ *   SWD_UNROLL = 1          整字节展开（完整镜像的 C 慢路径）
+ * lite 镜像不编译 C 慢路径（swd_transfer 只走 swd_fast_lite.c）。
  */
 #ifndef SWD_UNROLL
 #define SWD_UNROLL 0
@@ -191,13 +189,26 @@ void swd_port_off(void)
  *
  * 完整镜像请求 >= 3 MHz 时改走 swd_fast.c 的汇编快路径：15 个时钟/bit、
  * 低 8 / 高 7、实际 3.01056 MHz，且整笔传输内每个 SWCLK 周期严格相等。
- * 慢路径保留给 1 MHz / 2 MHz 等较低档位（以及 turnaround != 1 的回退），
- * 不改变原有标定。lite 镜像不编快路径，上限仍是 2 MHz。
+ * 慢路径保留给 1 MHz / 2 MHz 等较低档位（以及 turnaround != 1 的回退）。
+ * lite 镜像的 swd_transfer 固定走 swd_fast_lite.c 的 3 MHz 快路径（只支持
+ * turnaround = 1）；swd_set_clock 只给 SWJ_Sequence / SWD_Sequence 的 C 位
+ * 操作保留固定 ~1 MHz 延时。
  */
 #ifndef SWD_DEFAULT_HZ
 #define SWD_DEFAULT_HZ 1000000UL
 #endif
 
+#if DAP_LITE
+/*
+ * lite 的 SWD 传输固定走 3 MHz 快路径；这里只给 SWJ_Sequence / SWD_Sequence 的
+ * C 位操作保留固定半周期延时（约 1 MHz），不再做 32 位除法，省下 __divulong。
+ */
+void swd_set_clock(uint32_t hz)
+{
+    (void)hz;
+    swd_half_delay = 1u;
+}
+#else
 void swd_set_clock(uint32_t hz)
 {
     uint32_t half;
@@ -242,6 +253,7 @@ void swd_set_clock(uint32_t hz)
         swd_half_delay = (uint8_t)half;
     }
 }
+#endif /* DAP_LITE */
 
 void swj_sequence(uint16_t count, __xdata uint8_t *data)
 {
@@ -302,16 +314,13 @@ void swd_sequence(uint8_t info, __xdata uint8_t *swdo, __xdata uint8_t *swdi)
     }
 }
 
-#if !DAP_LITE
 /*
  * ACK 不是 OK 时的收尾（WAIT/FAULT 的 dummy 数据相位、协议错误退避）。
  *
- * 这是完整镜像的 3 MHz 快路径用的收尾函数（慢路径保留自己原来的内联实现，
- * 好让 lite 镜像的代码与加 3 MHz 快路径之前逐字节一致）。进入时 SWDIO 处于
- * 输入态（请求结束后已释放），SWCLK 为高；快路径只在 ACK 拍后返回（非 OK），
- * 没有打过数据相位，正好从这里接上。快路径下 swd_half_delay = 0，这里用慢
- * 路径的 SWD_CLK() 打 dummy 时钟；WAIT/FAULT 本来就要主机重试，不影响正常
- * 吞吐。
+ * 两个镜像的 3 MHz 快路径共用这个收尾函数（慢路径保留自己原来的内联实现）。
+ * 进入时 SWDIO 处于输入态（请求结束后已释放），SWCLK 为高；快路径只在 ACK
+ * 拍后返回（非 OK），没有打过数据相位，正好从这里接上。这里用 SWD_CLK()
+ * 打 dummy 时钟；WAIT/FAULT 本来就要主机重试，不影响正常吞吐。
  */
 static uint8_t swd_finish_bad_ack(uint8_t req, uint8_t ack)
 {
@@ -346,8 +355,8 @@ static uint8_t swd_finish_bad_ack(uint8_t req, uint8_t ack)
     SWD_SWDIO = 1;
     return ack;
 }
-#endif /* !DAP_LITE */
 
+#if !DAP_LITE
 uint8_t swd_transfer(uint8_t req, __data uint8_t *data)
 {
     uint8_t ack;
@@ -498,6 +507,63 @@ uint8_t swd_transfer(uint8_t req, __data uint8_t *data)
     SWD_SWDIO = 1;
     return ack;
 }
+#else /* DAP_LITE */
+/*
+ * lite 的 SWD 传输固定走 3 MHz 快路径（swd_fast_lite.c）；turnaround 固定为 1
+ * （main_lite.c 的 DAP_SWD_Configure 已强制）。这里只做请求字节、数据缓冲与
+ * 奇偶校验的胶水，不保留 C 慢路径。
+ */
+static const __code uint8_t swd_lite_parity4[16] = {
+    0u, 1u, 1u, 0u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 1u, 0u
+};
+
+uint8_t swd_transfer(uint8_t req, __data uint8_t *data)
+{
+    uint8_t low;
+    uint8_t ack;
+    uint8_t x;
+
+    low = (uint8_t)(req & 0x0Fu);
+    swd_fast_reqbyte = (uint8_t)(0x81u | (low << 1) |
+                                 ((uint8_t)(swd_lite_parity4[low]) << 5));
+
+    if ((req & DAP_TRANSFER_RnW) != 0u) {
+        swd_fast_read_xfer();
+        ack = swd_fast_ack;
+        if (ack == DAP_TRANSFER_OK) {
+            data[0] = swd_fast_d0;
+            data[1] = swd_fast_d1;
+            data[2] = swd_fast_d2;
+            data[3] = swd_fast_d3;
+            x = (uint8_t)(swd_fast_d0 ^ swd_fast_d1 ^
+                          swd_fast_d2 ^ swd_fast_d3);
+            x ^= (uint8_t)(x >> 4);
+            if (swd_lite_parity4[x & 0x0Fu] !=
+                (uint8_t)(swd_fast_parity_rx >> 7)) {
+                ack = DAP_TRANSFER_ERROR;
+            }
+        } else {
+            ack = swd_finish_bad_ack(req, ack);
+        }
+        return ack;
+    }
+
+    swd_fast_d0 = data[0];
+    swd_fast_d1 = data[1];
+    swd_fast_d2 = data[2];
+    swd_fast_d3 = data[3];
+    x = (uint8_t)(swd_fast_d0 ^ swd_fast_d1 ^
+                  swd_fast_d2 ^ swd_fast_d3);
+    x ^= (uint8_t)(x >> 4);
+    swd_fast_parity = swd_lite_parity4[x & 0x0Fu];
+    swd_fast_write_xfer();
+    ack = swd_fast_ack;
+    if (ack != DAP_TRANSFER_OK) {
+        ack = swd_finish_bad_ack(req, ack);
+    }
+    return ack;
+}
+#endif /* DAP_LITE */
 
 void swd_pins_write(uint8_t value, uint8_t select)
 {

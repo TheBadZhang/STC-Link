@@ -57,10 +57,10 @@ FULL_CFLAGS := $(COMMON_CFLAGS) -DDAP_LITE=0 -DDAP_VARIANT_CDC=1 -DSWD_UNROLL=1 
                --stack-auto --opt-code-speed
 FULL_LDFLAGS := $(COMMON_LDFLAGS) --code-size 65536 --stack-auto
 
-# 精简镜像：仅 DAP v2 bulk；命令层与主程序合并为 main_lite.c；体积优先
+# 精简镜像：仅 DAP v2 bulk；命令层与主程序合并为 main_lite.c；3M 紧凑汇编快路径；体积优先
 # Flash 硬上限 12 KiB（12,288 B）；MCU 实际有 64 KiB，但本项目按 12 KiB 预算约束
 LITE_SRCS := $(SRCDIR)/main_lite.c $(SRCDIR)/board.c $(SRCDIR)/swd_phys.c \
-             $(SRCDIR)/usb_desc.c $(SRCDIR)/stc_usb_dev.c
+             $(SRCDIR)/swd_fast_lite.c $(SRCDIR)/usb_desc.c $(SRCDIR)/stc_usb_dev.c
 LITE_CFLAGS := $(COMMON_CFLAGS) -DDAP_LITE=1 -DDAP_VARIANT_CDC=0 --opt-code-size
 LITE_LDFLAGS := $(COMMON_LDFLAGS) --code-size 12288
 

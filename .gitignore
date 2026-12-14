@@ -1,0 +1,10 @@
+.cache
+.vscode
+.clice
+
+build
+
+stc8h-template
+build.ps1
+__pycache__/
+*.pyc
