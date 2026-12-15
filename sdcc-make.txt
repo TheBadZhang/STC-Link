@@ -1,0 +1,30 @@
+# sdcc-make — build targets for the SDCC Web IDE
+#
+# A target starts with a [name] line. Supported keys:
+#   out     = output HEX file name (default: <name>.hex)
+#   cflags  = compiler flags passed to sdcc (same syntax as the command line)
+#   ldflags = linker flags passed to sdcc when linking
+#   sources = .c files compiled for this target, in link order
+#   headers = .h files the target depends on (they must exist in the project)
+#   defines = macro definitions; every token is passed as -D<token>
+#
+# Lines starting with # are comments; blank lines are ignored.  Unknown keys
+# and malformed lines are reported in the build log.  Editing this file in the
+# IDE takes effect on the next Build (the project is re-parsed first).
+#
+
+[full]
+out     = stc-link.hex
+cflags  = -mmcs51 --std=c11 --model-large --disable-warning 110 -Isrc --stack-auto --opt-code-speed
+ldflags = -mmcs51 --model-large --iram-size 256 --xram-size 8192 --out-fmt-ihx --code-size 65536 --stack-auto
+defines = MAIN_Fosc=45158400UL DAP_LITE=0 DAP_VARIANT_CDC=1 SWD_UNROLL=1
+sources = src/main.c src/cdc_bridge.c src/board.c src/swd_phys.c src/swd_fast.c src/usb_desc.c src/stc_usb_dev.c src/DAP.c
+headers = src/board.h src/cdc_bridge.h src/compiler.h src/config.h src/DAP.h src/DAP_config.h src/defs.h src/sdcc_compat.h src/stc8h.h src/stc_usb_dev.h src/swd_fast.h src/swd_phys.h src/usb_desc.h src/usb_ident.h
+
+[lite]
+out     = stc-link-lite.hex
+cflags  = -mmcs51 --std=c11 --model-large --disable-warning 110 -Isrc --opt-code-size
+ldflags = -mmcs51 --model-large --iram-size 256 --xram-size 8192 --out-fmt-ihx --code-size 12288
+defines = MAIN_Fosc=45158400UL DAP_LITE=1 DAP_VARIANT_CDC=0
+sources = src/main_lite.c src/board.c src/swd_phys.c src/swd_fast_lite.c src/usb_desc.c src/stc_usb_dev.c
+headers = src/board.h src/cdc_bridge.h src/compiler.h src/config.h src/DAP.h src/DAP_config.h src/defs.h src/sdcc_compat.h src/stc8h.h src/stc_usb_dev.h src/swd_fast.h src/swd_phys.h src/usb_desc.h src/usb_ident.h
